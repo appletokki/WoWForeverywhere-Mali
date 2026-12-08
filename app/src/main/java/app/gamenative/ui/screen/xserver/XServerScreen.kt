@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Color
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
@@ -120,6 +122,7 @@ import app.gamenative.utils.downloader.GraphicsDriverDownloader
 import app.gamenative.utils.BrightnessManager
 import app.gamenative.utils.downloader.WinComponentDownloader
 import app.gamenative.utils.WineProcessSnapshotHelper
+import app.gamenative.wow.input.KeyboardAppTyping
 import app.gamenative.wow.ui.BackPressGuard
 import com.winlator.alsaserver.ALSAClient
 import com.winlator.container.Container
@@ -183,6 +186,7 @@ import com.winlator.xenvironment.components.VirGLRendererComponent
 import com.winlator.xenvironment.components.VortekRendererComponent
 import com.winlator.xenvironment.components.XServerComponent
 import com.winlator.xserver.Keyboard
+import com.winlator.xserver.Pointer
 import com.winlator.xserver.Property
 import com.winlator.xserver.ScreenInfo
 import com.winlator.xserver.ShmFramePacer
@@ -554,7 +558,8 @@ fun XServerScreen(
     }
     fun shouldShowMouseCursor(): Boolean {
         return !container.isDisableMouseInput &&
-            (!container.isTouchscreenMode || currentGestureConfig.showCursorInTouchscreenMode)
+            (!container.isTouchscreenMode || currentGestureConfig.showCursorInTouchscreenMode) &&
+            xServerView?.getxServer()?.isCursorAutoHidden != true
     }
     fun applyMouseCursorVisibility() {
         xServerView?.renderer?.setCursorVisible(shouldShowMouseCursor())
@@ -992,6 +997,14 @@ fun XServerScreen(
         }
     }
 
+    /** Korean, Japanese or Chinese on a physical keyboard: its keys go through the keyboard app first (#101). */
+    fun applyKeyboardAppTyping() {
+        val view = PluviaApp.touchpadView ?: return
+        val receiver = imeInputReceiver
+        val on = hasPhysicalKeyboard && receiver != null && KeyboardAppTyping.isEnabled(context)
+        view.setHardwareTextInput(if (on) TouchpadView.HardwareTextInput { receiver!!.hardwareConnection(it) } else null)
+    }
+
     fun scanForExternalDevices() {
         val deviceIds = InputDevice.getDeviceIds()
         hasPhysicalKeyboard = deviceIds.any { id ->
@@ -1011,6 +1024,7 @@ fun XServerScreen(
         hasPhysicalController = controllerManager.getDetectedDevices().isNotEmpty()
         controllerSlotStatusVersion++
         xServerView?.getxServer()?.winHandler?.refreshControllerMappingsForHotplug()
+        applyKeyboardAppTyping()
 
         if (!usingScreenMirror &&
             !hasInternalTouchpad && !hasPhysicalMouse && !hasPhysicalKeyboard && !hasPhysicalController &&
@@ -1496,7 +1510,25 @@ fun XServerScreen(
                 !keepPausedForEditor
         // logD("onKeyEvent(${it.event.device.sources})\n\tisGamepad: $isGamepad\n\tisKeyboard: $isKeyboard\n\t${it.event}")
 
-        if (waitingForManualResume) {
+        // Android turns a mouse's side buttons into Back and Forward keys, and Back opened the quick menu (#99).
+        // From a mouse they go to the game as its side buttons instead.
+        val fromMouse = it.event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            it.event.device?.supportsSource(InputDevice.SOURCE_MOUSE) == true
+        val mouseSideButton = when (it.event.keyCode) {
+            KeyEvent.KEYCODE_BACK -> Pointer.Button.BUTTON_BACK
+            KeyEvent.KEYCODE_FORWARD -> Pointer.Button.BUTTON_FORWARD
+            else -> null
+        }?.takeIf { !isGamepad && fromMouse }
+
+        if (mouseSideButton != null) {
+            val inGame = !waitingForManualResume && !showQuickMenu && !showElementEditor && !keepPausedForEditor && !isEditMode
+            when (it.event.action) {
+                KeyEvent.ACTION_DOWN -> if (inGame && it.event.repeatCount == 0) xServerView?.getxServer()?.injectPointerButtonPress(mouseSideButton)
+                // Always released, so a menu opening mid-press can't leave it held.
+                KeyEvent.ACTION_UP -> xServerView?.getxServer()?.injectPointerButtonRelease(mouseSideButton)
+            }
+            true
+        } else if (waitingForManualResume) {
             when (it.event.keyCode) {
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_BUTTON_A,
@@ -1529,6 +1561,7 @@ fun XServerScreen(
         } else {
             var handled = false
             if (isGamepad) {
+                xServerView!!.getxServer().noteGamepadInput()
                 val winHandler = xServerView!!.getxServer().winHandler
                 if (it.event.action == KeyEvent.ACTION_DOWN && it.event.repeatCount == 0 &&
                     ControllerManager.getInstance().noteGamepadButton(it.event.device.id)
@@ -1585,6 +1618,7 @@ fun XServerScreen(
         } else {
             var handled = false
             if (isGamepad && it.event != null) {
+                xServerView!!.getxServer().noteGamepadInput()
                 val winHandler = xServerView!!.getxServer().winHandler
                 ControllerManager.getInstance().noteGamepadActivity(it.event)
                 val assignedSlot = ControllerManager.getInstance().getSlotForDevice(it.event.device.id)
@@ -1917,6 +1951,8 @@ fun XServerScreen(
                     }
                 }
                 getxServer().renderer = renderer
+                // Gamepad input hides the cursor, pointer input shows it again (#107).
+                getxServer().setCursorAutoHideListener { Handler(Looper.getMainLooper()).post { applyMouseCursorVisibility() } }
                 PluviaApp.touchpadView = TouchpadView(context, getxServer(), PrefManager.getBoolean("capture_pointer_on_external_mouse", true))
                 PluviaApp.touchpadView?.setMoveCursorToTouchpoint(PrefManager.getBoolean("move_cursor_to_touchpoint", false))
 
@@ -1978,6 +2014,7 @@ fun XServerScreen(
                 frameLayout.addView(imeReceiver)
                 imeInputReceiver = imeReceiver
                 PluviaApp.imeInputReceiver = imeReceiver
+                applyKeyboardAppTyping()
 
                 getxServer().winHandler = WinHandler(getxServer(), this)
                 win32AppWorkarounds = Win32AppWorkarounds(getxServer())
